@@ -245,18 +245,14 @@ export async function bulkDeleteQuestions(question_ids) {
 export async function uploadExcel(file) {
   const form = new FormData();
   form.append("file", file);
-  const res = await api.post("/questions/upload", form, {
-    headers: { "Content-Type": "multipart/form-data" },
-  });
+  const res = await api.post("/questions/upload", form);
   return res.data;
 }
 
 export async function uploadImage(file) {
   const form = new FormData();
   form.append("file", file);
-  const res = await api.post("/questions/upload-image", form, {
-    headers: { "Content-Type": "multipart/form-data" },
-  });
+  const res = await api.post("/questions/upload-image", form);
   return res.data;
 }
 
