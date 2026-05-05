@@ -12,13 +12,19 @@ from fastapi.staticfiles import StaticFiles
 
 import models  # noqa: F401 - registers SQLAlchemy models
 from database import Base, engine
-from routes import questions
+from database import SessionLocal
+from routes import auth, dashboard, questions, users
+from schema_migrations import ensure_schema
+from security import ensure_security_seed
 
 BASE_DIR = Path(__file__).resolve().parent
 QUESTION_IMAGE_DIR = BASE_DIR / "uploads" / "question_images"
 QUESTION_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 Base.metadata.create_all(bind=engine)
+ensure_schema(engine)
+with SessionLocal() as seed_db:
+    ensure_security_seed(seed_db)
 
 app = FastAPI(
     title="QuizMint - Question Bank Engine",
@@ -45,7 +51,10 @@ app.mount(
     name="question_images",
 )
 
+app.include_router(auth.router)
+app.include_router(users.router)
 app.include_router(questions.router)
+app.include_router(dashboard.router)
 
 
 @app.get("/")

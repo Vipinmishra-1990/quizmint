@@ -5,11 +5,14 @@ Business-rule validation for question content and workflow movement.
 
 State machine
 -------------
-  Uploaded   -> Draft                      (Keep from Upload Review)
-  Draft      -> Approved | Rejected
-  Approved   -> Submitted                  (final commit)
-  Submitted  -> (terminal)
-  Rejected   -> (terminal, but row may be hard-deleted)
+  Uploaded               -> Draft                      (Keep from Upload Review)
+  Draft                  -> Submitted for Review
+  Submitted for Review   -> Assigned for Review | Sent Back | Rejected
+  Assigned for Review    -> Under Review | Sent Back
+  Under Review           -> Approved | Rejected | Sent Back | Duplicate
+  Approved               -> Submitted | Sent Back
+  Submitted              -> Locked
+  Locked                 -> (terminal)
 
 Hard delete is allowed only for Uploaded, Draft, or Rejected rows.
 Approved and Submitted rows must not be deleted (handled in crud.py).
@@ -39,17 +42,35 @@ LEGACY_TYPE_ALIASES = {
 VALID_DIFFICULTY = {"Easy", "Medium", "Difficult", "Hard"}
 VALID_DIFFICULTY_ALIASES = {"easy": "Easy", "medium": "Medium", "difficult": "Difficult", "hard": "Hard"}
 
-VALID_STATUS = {"Uploaded", "Draft", "Submitted", "Approved", "Rejected"}
+VALID_STATUS = {
+    "Uploaded",
+    "Draft",
+    "Submitted for Review",
+    "Assigned for Review",
+    "Under Review",
+    "Approved",
+    "Rejected",
+    "Sent Back",
+    "Duplicate",
+    "Submitted",
+    "Locked",
+}
 ALLOWED_TRANSITIONS = {
     "Uploaded": {"Draft"},
-    "Draft": {"Approved", "Rejected"},
-    "Approved": {"Submitted"},
-    "Submitted": set(),
+    "Draft": {"Submitted for Review", "Assigned for Review", "Rejected"},
+    "Submitted for Review": {"Assigned for Review", "Sent Back", "Rejected"},
+    "Assigned for Review": {"Under Review", "Sent Back", "Approved", "Rejected", "Duplicate"},
+    "Under Review": {"Approved", "Rejected", "Sent Back", "Duplicate"},
+    "Approved": {"Submitted", "Sent Back"},
     "Rejected": set(),
+    "Sent Back": {"Draft", "Submitted for Review"},
+    "Duplicate": set(),
+    "Submitted": {"Locked"},
+    "Locked": set(),
 }
 
 # Hard delete allowed only from these states.
-DELETABLE_STATUSES = {"Uploaded", "Draft", "Rejected"}
+DELETABLE_STATUSES = {"Uploaded", "Draft", "Rejected", "Duplicate"}
 
 
 def _err(message: str):
@@ -64,7 +85,7 @@ def clean_text(value):
 
 
 def normalize_question_type(value: str) -> str:
-    raw = (value or "").strip().upper().replace(" ", "_").replace("-", "-")
+    raw = (value or "").strip().upper().replace(" ", "_")
     raw = LEGACY_TYPE_ALIASES.get(raw, raw)
     if raw not in VALID_QUESTION_TYPES:
         _err(f"question_type must be one of {sorted(VALID_QUESTION_TYPES)}")

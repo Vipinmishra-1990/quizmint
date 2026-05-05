@@ -29,7 +29,7 @@ const EMPTY = {
 
 const allowedImageTypes = [".jpg", ".jpeg", ".png", ".webp"];
 
-export default function QuestionForm({ editing, onSaved, onCancel }) {
+export default function QuestionForm({ editing, onSaved, onCancel, currentUser }) {
   const [form, setForm] = useState(EMPTY);
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState("");
@@ -48,12 +48,12 @@ export default function QuestionForm({ editing, onSaved, onCancel }) {
       setForm(cleaned);
       setImagePreview(editing.image_url ? resolveImageUrl(editing.image_url) : "");
     } else {
-      setForm(EMPTY);
+      setForm({ ...EMPTY, created_by: currentUser?.email || "" });
       setImagePreview("");
     }
     setImageFile(null);
     setError("");
-  }, [editing]);
+  }, [editing, currentUser]);
 
   const type = form.question_type;
   const showCase = type === "CASE_STUDY";
@@ -246,7 +246,10 @@ export default function QuestionForm({ editing, onSaved, onCancel }) {
         <label>Class Level<input name="class_level" value={form.class_level} onChange={change} /></label>
         <label>Skill<input name="skill" value={form.skill} onChange={change} /></label>
         <label>Tags<input name="tags" value={form.tags} onChange={change} /></label>
-        <label>Created By<input name="created_by" value={form.created_by} onChange={change} required /></label>
+        <label>
+          Created By
+          <input name="created_by" value={form.created_by} onChange={change} required readOnly={Boolean(currentUser)} />
+        </label>
       </div>
 
       <label>

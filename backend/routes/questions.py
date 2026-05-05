@@ -19,17 +19,24 @@ import crud
 from database import get_db
 from models import Question
 from schemas import (
+    AssignReviewerRequest,
+    BulkAssignRequest,
+    BulkStatusActionRequest,
     BulkDeleteRequest,
     BulkDeleteResponse,
     BulkStatusResponse,
     BulkStatusUpdate,
     DashboardSummary,
     DownloadLogOut,
+    QuestionActionRequest,
     QuestionCreate,
     QuestionOut,
     QuestionUpdate,
+    ReviewActionRequest,
+    StatusActionRequest,
     StatusUpdate,
 )
+from security import get_current_user, require_any_role, role_name
 from validators import validate_question
 
 router = APIRouter(prefix="/questions", tags=["questions"])
@@ -72,6 +79,9 @@ EXCEL_COLUMNS = [
     "status",
     "created_by",
     "reviewed_by",
+    "assigned_to",
+    "final_approved_by",
+    "is_locked",
 ]
 
 EXPORT_COLUMNS = [
@@ -97,6 +107,9 @@ EXPORT_COLUMNS = [
     "status",
     "created_by",
     "reviewed_by",
+    "assigned_to",
+    "final_approved_by",
+    "is_locked",
     "image_url",
     "created_at",
     "updated_at",
@@ -269,6 +282,7 @@ def _filtered_questions(
     status: Optional[str] = None,
     created_by: Optional[str] = None,
     reviewed_by: Optional[str] = None,
+    assigned_to: Optional[str] = None,
     upload_batch_id: Optional[str] = None,
     question_ids: Optional[List[int]] = None,
 ):
@@ -287,6 +301,7 @@ def _filtered_questions(
         status=status,
         created_by=created_by,
         reviewed_by=reviewed_by,
+        assigned_to=assigned_to,
         upload_batch_id=upload_batch_id,
         question_ids=question_ids,
         limit=100000,
@@ -320,6 +335,9 @@ def _question_records(rows):
                 "status": row.status,
                 "created_by": row.created_by,
                 "reviewed_by": row.reviewed_by,
+                "assigned_to": row.assigned_to,
+                "final_approved_by": row.final_approved_by,
+                "is_locked": row.is_locked,
                 "image_url": row.image_url,
                 "created_at": _excel_datetime(row.created_at),
                 "updated_at": _excel_datetime(row.updated_at),
@@ -336,6 +354,17 @@ def _filter_snapshot(**kwargs) -> dict:
             continue
         snapshot[key] = value
     return snapshot
+
+
+def _scope_question_filters(current_user, status, created_by, assigned_to):
+    current_role = role_name(current_user)
+    if current_role == "Reviewer":
+        assigned_to = current_user.email
+    elif current_role == "Author":
+        created_by = current_user.email
+    elif current_role == "Viewer" and not status:
+        status = "Submitted"
+    return status, created_by, assigned_to
 
 
 def _paragraph(text):
@@ -427,8 +456,22 @@ def _build_pdf_with_reportlab(records):
 
 
 @router.post("", response_model=QuestionOut, status_code=201)
-def create(payload: QuestionCreate, db: Session = Depends(get_db)):
-    return crud.create_question(db, payload)
+def create(
+    payload: QuestionCreate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Author"])
+    return crud.create_question(db, payload, user=current_user)
+
+
+@router.post("/create", response_model=QuestionOut, status_code=201)
+def create_alias(
+    payload: QuestionCreate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    return create(payload=payload, db=db, current_user=current_user)
 
 
 @router.get("", response_model=List[QuestionOut])
@@ -446,12 +489,15 @@ def list_all(
     status: Optional[str] = None,
     created_by: Optional[str] = None,
     reviewed_by: Optional[str] = None,
+    assigned_to: Optional[str] = None,
     upload_batch_id: Optional[str] = None,
     question_ids: Optional[List[int]] = Query(None),
     skip: int = 0,
     limit: int = 500,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
+    status, created_by, assigned_to = _scope_question_filters(current_user, status, created_by, assigned_to)
     return crud.list_questions(
         db,
         keyword=keyword,
@@ -467,6 +513,7 @@ def list_all(
         status=status,
         created_by=created_by,
         reviewed_by=reviewed_by,
+        assigned_to=assigned_to,
         upload_batch_id=upload_batch_id,
         question_ids=question_ids,
         skip=skip,
@@ -475,7 +522,10 @@ def list_all(
 
 
 @router.post("/upload-image")
-async def upload_image(file: UploadFile = File(...)):
+async def upload_image(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
     extension = Path(file.filename or "").suffix.lower()
     if extension not in ALLOWED_IMAGE_EXTENSIONS:
         raise HTTPException(400, "Unsupported image format. Use .jpg, .jpeg, .png, or .webp")
@@ -498,12 +548,14 @@ async def upload_excel(
     file: UploadFile = File(...),
     uploaded_by: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     """Validate every row, then insert valid rows with status='Uploaded'.
 
     Rows land in the Upload Review queue. Admin chooses Keep (move to Draft)
     or Delete (hard remove) from there.
     """
+    require_any_role(current_user, ["Super Admin", "Content Manager", "Author"])
     filename = file.filename or ""
     if not filename.lower().endswith((".xlsx", ".xls")):
         raise HTTPException(400, "Please upload only .xlsx or .xls files")
@@ -528,12 +580,24 @@ async def upload_excel(
     batch_id = uuid4().hex
     valid_rows = []
     errors = []
+    existing_texts = {
+        (value or "").strip().lower()
+        for (value,) in db.query(Question.question_text).all()
+        if value
+    }
+    file_texts = set()
 
     for index, row in dataframe.iterrows():
         row_number = index + 2
         cleaned = {column: _clean_excel_value(row[column]) if column in dataframe.columns else None for column in EXCEL_COLUMNS}
-        # Force every uploaded row into the review queue regardless of file value.
-        cleaned["status"] = "Uploaded"
+        # Managers/Admins use Upload Review; Authors receive their uploads as own Drafts.
+        cleaned["status"] = "Draft" if role_name(current_user) == "Author" else "Uploaded"
+        cleaned["created_by"] = cleaned.get("created_by") or uploaded_by or current_user.email
+        normalized_text = (cleaned.get("question_text") or "").strip().lower()
+        if normalized_text in existing_texts or normalized_text in file_texts:
+            errors.append({"row": row_number, "error": "Duplicate question_text detected"})
+            continue
+        file_texts.add(normalized_text)
 
         try:
             validate_question(cleaned)
@@ -561,11 +625,22 @@ async def upload_excel(
     for cleaned in valid_rows:
         db.add(Question(**cleaned))
     if valid_rows:
+        crud.log_audit(
+            db,
+            action="questions.upload",
+            entity_type="upload_batch",
+            user=current_user,
+            new_value={"upload_batch_id": batch_id, "inserted": len(valid_rows)},
+        )
         db.commit()
 
     return {
         "validation_failed": False,
-        "message": f"{len(valid_rows)} question(s) sent to Upload Review.",
+        "message": (
+            f"{len(valid_rows)} question(s) saved as Draft."
+            if role_name(current_user) == "Author"
+            else f"{len(valid_rows)} question(s) sent to Upload Review."
+        ),
         "total_rows": int(len(dataframe)),
         "successfully_inserted_rows": len(valid_rows),
         "inserted": len(valid_rows),
@@ -575,6 +650,16 @@ async def upload_excel(
         "upload_batch_id": batch_id,
         "uploaded_by": uploaded_by,
     }
+
+
+@router.post("/upload")
+async def upload_alias(
+    file: UploadFile = File(...),
+    uploaded_by: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    return await upload_excel(file=file, uploaded_by=uploaded_by, db=db, current_user=current_user)
 
 
 @router.get("/template/excel")
@@ -840,7 +925,11 @@ def export_pdf_legacy(
 
 
 @router.get("/downloads", response_model=List[DownloadLogOut])
-def list_downloads(limit: int = 200, db: Session = Depends(get_db)):
+def list_downloads(
+    limit: int = 200,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
     return crud.list_downloads(db, limit=limit)
 
 
@@ -862,6 +951,7 @@ def dashboard_summary(
     upload_batch_id: Optional[str] = None,
     question_ids: Optional[List[int]] = Query(None),
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     return crud.dashboard_summary(
         db,
@@ -884,53 +974,381 @@ def dashboard_summary(
 
 
 @router.get("/powerbi/analytics")
-def powerbi_analytics(db: Session = Depends(get_db)):
+def powerbi_analytics(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
     return crud.powerbi_analytics(db)
 
 
 @router.patch("/bulk-status", response_model=BulkStatusResponse)
-def bulk_status(payload: BulkStatusUpdate, db: Session = Depends(get_db)):
+def bulk_status(
+    payload: BulkStatusUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Content Manager"])
     return crud.bulk_change_status(
         db,
         question_ids=payload.question_ids,
         new_status=payload.new_status,
         reviewed_by=payload.reviewed_by,
+        moved_by=payload.moved_by,
+        comment=payload.comment,
     )
 
 
-@router.delete("/bulk-delete", response_model=BulkDeleteResponse)
-def bulk_delete(payload: BulkDeleteRequest, db: Session = Depends(get_db)):
-    # crud.bulk_delete_questions defaults to DELETABLE_STATUSES = {Uploaded, Draft, Rejected}.
-    return crud.bulk_delete_questions(db, question_ids=payload.question_ids)
+def _actor_from_payload(payload):
+    return payload.moved_by or payload.reviewed_by
 
 
-@router.get("/{question_id}", response_model=QuestionOut)
-def get_one(question_id: int, db: Session = Depends(get_db)):
-    question = crud.get_question(db, question_id)
+@router.get("/my-created", response_model=List[QuestionOut])
+def my_created(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    return crud.list_questions(db, created_by=current_user.email, limit=100000)
+
+
+@router.get("/my-assigned", response_model=List[QuestionOut])
+def my_assigned(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    return crud.list_questions(db, assigned_to=current_user.email, limit=100000)
+
+
+@router.post("/submit-for-review", response_model=QuestionOut)
+def submit_for_review(
+    payload: QuestionActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Author"])
+    question = crud.submit_for_review(db, payload.question_id, user=current_user, comment=payload.comment)
     if not question:
         raise HTTPException(404, "Question not found")
     return question
 
 
+@router.post("/assign-reviewer", response_model=QuestionOut)
+def assign_reviewer(
+    payload: AssignReviewerRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Content Manager"])
+    question = crud.assign_reviewer(
+        db,
+        payload.question_id,
+        assigned_to=payload.assigned_to,
+        user=current_user,
+        comment=payload.comment,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/start-review", response_model=QuestionOut)
+def start_review(
+    payload: QuestionActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    question = crud.start_review(db, payload.question_id, user=current_user, comment=payload.comment)
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/review", response_model=QuestionOut)
+def review(
+    payload: ReviewActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    question = crud.review_question(
+        db,
+        payload.question_id,
+        payload.action,
+        user=current_user,
+        comment=payload.comment,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/final-submit", response_model=QuestionOut)
+def final_submit(
+    payload: QuestionActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "QA Lead"])
+    question = crud.final_submit_question(db, payload.question_id, user=current_user, comment=payload.comment)
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/approve", response_model=QuestionOut)
+def approve(
+    payload: StatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    question = crud.approve_question(
+        db,
+        payload.question_id,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/reject", response_model=QuestionOut)
+def reject(
+    payload: StatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    question = crud.reject_question(
+        db,
+        payload.question_id,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/submit", response_model=QuestionOut)
+def submit(
+    payload: StatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "QA Lead"])
+    question = crud.submit_question(
+        db,
+        payload.question_id,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/send-back", response_model=QuestionOut)
+def send_back(
+    payload: StatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer", "QA Lead"])
+    question = crud.send_back_question(
+        db,
+        payload.question_id,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/mark-duplicate", response_model=QuestionOut)
+def mark_duplicate(
+    payload: QuestionActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    question = crud.mark_duplicate_question(db, payload.question_id, user=current_user, comment=payload.comment)
+    if not question:
+        raise HTTPException(404, "Question not found")
+    return question
+
+
+@router.post("/delete")
+def delete_via_post(
+    payload: QuestionActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin"])
+    ok = crud.delete_question(db, payload.question_id, user=current_user)
+    if not ok:
+        raise HTTPException(404, "Question not found")
+    return {"message": f"Question {payload.question_id} deleted"}
+
+
+@router.post("/bulk-approve", response_model=BulkStatusResponse)
+def bulk_approve(
+    payload: BulkStatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    return crud.bulk_approve_questions(
+        db,
+        question_ids=payload.question_ids,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+
+
+@router.post("/bulk-submit", response_model=BulkStatusResponse)
+def bulk_submit(
+    payload: BulkStatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "QA Lead"])
+    return crud.bulk_submit_questions(
+        db,
+        question_ids=payload.question_ids,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+
+
+@router.post("/bulk-reject", response_model=BulkStatusResponse)
+def bulk_reject(
+    payload: BulkStatusActionRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Reviewer"])
+    return crud.bulk_reject_questions(
+        db,
+        question_ids=payload.question_ids,
+        reviewed_by=payload.reviewed_by,
+        moved_by=_actor_from_payload(payload),
+        comment=payload.comment,
+        user=current_user,
+    )
+
+
+@router.post("/bulk-assign", response_model=BulkStatusResponse)
+def bulk_assign(
+    payload: BulkAssignRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin", "Content Manager"])
+    return crud.bulk_assign_questions(
+        db,
+        question_ids=payload.question_ids,
+        assigned_to=payload.assigned_to,
+        user=current_user,
+        comment=payload.comment,
+    )
+
+
+@router.delete("/bulk-delete", response_model=BulkDeleteResponse)
+def bulk_delete(
+    payload: BulkDeleteRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin"])
+    # crud.bulk_delete_questions defaults to DELETABLE_STATUSES = {Uploaded, Draft, Rejected}.
+    return crud.bulk_delete_questions(db, question_ids=payload.question_ids)
+
+
+@router.get("/{question_id}", response_model=QuestionOut)
+def get_one(
+    question_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    question = crud.get_question(db, question_id)
+    if not question:
+        raise HTTPException(404, "Question not found")
+    current_role = role_name(current_user)
+    if current_role == "Reviewer" and question.assigned_to != current_user.email:
+        raise HTTPException(403, "Reviewer can only see assigned questions")
+    if current_role == "Author" and question.created_by != current_user.email:
+        raise HTTPException(403, "Author can only see own questions")
+    if current_role == "Viewer" and question.status not in {"Approved", "Submitted", "Locked"}:
+        raise HTTPException(403, "Viewer can see only approved/submitted question bank")
+    return question
+
+
 @router.put("/{question_id}", response_model=QuestionOut)
-def update(question_id: int, payload: QuestionUpdate, db: Session = Depends(get_db)):
-    question = crud.update_question(db, question_id, payload)
+def update(
+    question_id: int,
+    payload: QuestionUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    existing = crud.get_question(db, question_id)
+    if not existing:
+        raise HTTPException(404, "Question not found")
+    current_role = role_name(current_user)
+    if current_role == "Author":
+        if existing.created_by != current_user.email or existing.status not in {"Draft", "Sent Back"}:
+            raise HTTPException(403, "Authors can edit only their own Draft or Sent Back questions")
+    elif current_role not in {"Super Admin"}:
+        raise HTTPException(403, "Only Super Admin or owning Author can edit questions")
+    question = crud.update_question(db, question_id, payload, user=current_user)
     if not question:
         raise HTTPException(404, "Question not found")
     return question
 
 
 @router.delete("/{question_id}")
-def remove(question_id: int, db: Session = Depends(get_db)):
-    ok = crud.delete_question(db, question_id)
+def remove(
+    question_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin"])
+    ok = crud.delete_question(db, question_id, user=current_user)
     if not ok:
         raise HTTPException(404, "Question not found")
     return {"message": f"Question {question_id} deleted"}
 
 
 @router.patch("/{question_id}/status", response_model=QuestionOut)
-def change_status(question_id: int, payload: StatusUpdate, db: Session = Depends(get_db)):
-    question = crud.change_status(db, question_id, payload.status, payload.reviewed_by)
+def change_status(
+    question_id: int,
+    payload: StatusUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_any_role(current_user, ["Super Admin"])
+    question = crud.change_status(
+        db,
+        question_id,
+        payload.status,
+        payload.reviewed_by,
+        payload.moved_by,
+        payload.comment,
+    )
     if not question:
         raise HTTPException(404, "Question not found")
     return question

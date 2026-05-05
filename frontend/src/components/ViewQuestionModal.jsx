@@ -16,7 +16,7 @@ export default function ViewQuestionModal({ question, onClose }) {
         <div className="qm-modal-header">
           <div>
             <h2>Question #{question.id}</h2>
-            <span>{question.question_type} · {question.status}</span>
+            <span>{question.question_type} - {question.status}</span>
           </div>
           <button className="qm-icon-btn" type="button" onClick={onClose} aria-label="Close">x</button>
         </div>

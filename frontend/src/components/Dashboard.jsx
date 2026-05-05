@@ -1,5 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  bulkApprove,
+  bulkAssign,
+  bulkReject,
+  bulkSubmit,
   bulkStatus,
   exportQuestionsExcel,
   exportQuestionsPDF,
@@ -8,7 +12,20 @@ import {
 } from "../api/questionApi";
 
 const emptySummary = {
-  overall: { total: 0, uploaded: 0, draft: 0, submitted: 0, approved: 0, rejected: 0 },
+  overall: {
+    total: 0,
+    uploaded: 0,
+    draft: 0,
+    submitted_for_review: 0,
+    assigned_for_review: 0,
+    under_review: 0,
+    approved: 0,
+    rejected: 0,
+    sent_back: 0,
+    duplicate: 0,
+    submitted: 0,
+    locked: 0,
+  },
   kpis: {
     total_domains: 0,
     total_subjects: 0,
@@ -43,6 +60,16 @@ const EMPTY_FILTERS = {
 };
 
 const chartColors = ["#286447", "#c99a2e", "#2563a8", "#168258", "#c2413b", "#7c3aed", "#0f766e", "#ea580c"];
+
+function userRole(user) {
+  return user?.role_name || "Viewer";
+}
+
+function sameStatus(questions) {
+  if (!questions.length) return "";
+  const status = questions[0].status;
+  return questions.every((question) => question.status === status) ? status : "Mixed";
+}
 
 function cleanFilters(filters) {
   const cleaned = {};
@@ -169,9 +196,15 @@ function FilterBar({ filters, onChange, onReset, onView }) {
             <option value="">Any</option>
             <option>Uploaded</option>
             <option>Draft</option>
+            <option>Submitted for Review</option>
+            <option>Assigned for Review</option>
+            <option>Under Review</option>
             <option>Approved</option>
             <option>Submitted</option>
             <option>Rejected</option>
+            <option>Sent Back</option>
+            <option>Duplicate</option>
+            <option>Locked</option>
           </select>
         </label>
         <label>
@@ -305,7 +338,7 @@ function QuestionPool({ questions, loading, selectedIds, onToggleOne, onToggleAl
   );
 }
 
-export default function Dashboard({ refreshKey }) {
+export default function Dashboard({ refreshKey, currentUser }) {
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [summary, setSummary] = useState(emptySummary);
   const [loadingSummary, setLoadingSummary] = useState(true);
@@ -414,15 +447,77 @@ export default function Dashboard({ refreshKey }) {
     setSelectedIds((current) => current.length === questions.length ? [] : questions.map((question) => question.id));
   }
 
-  async function moveSelected(newStatus) {
+  async function moveSelected(newStatus, actionLabel = "updated") {
     if (!selectedIds.length) {
       setMessage("Select at least one question.");
       return;
     }
     try {
-      const result = await bulkStatus(selectedIds, newStatus, "Vipin");
+      const result = await bulkStatus(selectedIds, newStatus, currentUser?.email);
       const failed = result.failed_items?.length || 0;
-      setMessage(`${result.updated_count} moved to ${newStatus}. ${failed} failed due to workflow rules.`);
+      setMessage(`${result.updated_count} ${actionLabel}. ${failed} failed due to workflow rules.`);
+      if (questionFilters) setQuestionFilters({ ...questionFilters });
+      setFilters({ ...filters });
+    } catch (err) {
+      setMessage(err?.response?.data?.detail || err.message);
+    }
+  }
+
+  async function bulkAssignSelected() {
+    if (!selectedIds.length) {
+      setMessage("Select at least one question.");
+      return;
+    }
+    const assignedTo = window.prompt("Assign reviewer email", "");
+    if (!assignedTo?.trim()) {
+      setMessage("Reviewer email is required.");
+      return;
+    }
+    try {
+      const result = await bulkAssign(selectedIds, assignedTo.trim(), `Dashboard bulk assign to ${assignedTo.trim()}`);
+      const failed = result.failed_items?.length || 0;
+      setMessage(`${result.updated_count} assigned. ${failed} failed.`);
+      if (questionFilters) setQuestionFilters({ ...questionFilters });
+      setFilters({ ...filters });
+    } catch (err) {
+      setMessage(err?.response?.data?.detail || err.message);
+    }
+  }
+
+  async function bulkApproveSelected() {
+    try {
+      const result = await bulkApprove(selectedIds, currentUser?.email);
+      const failed = result.failed_items?.length || 0;
+      setMessage(`${result.updated_count} approved. ${failed} failed.`);
+      if (questionFilters) setQuestionFilters({ ...questionFilters });
+      setFilters({ ...filters });
+    } catch (err) {
+      setMessage(err?.response?.data?.detail || err.message);
+    }
+  }
+
+  async function bulkRejectSelected() {
+    const comment = window.prompt("Bulk reject comment", "");
+    if (!comment?.trim()) {
+      setMessage("Comment is required.");
+      return;
+    }
+    try {
+      const result = await bulkReject(selectedIds, comment.trim());
+      const failed = result.failed_items?.length || 0;
+      setMessage(`${result.updated_count} rejected. ${failed} failed.`);
+      if (questionFilters) setQuestionFilters({ ...questionFilters });
+      setFilters({ ...filters });
+    } catch (err) {
+      setMessage(err?.response?.data?.detail || err.message);
+    }
+  }
+
+  async function bulkSubmitSelected() {
+    try {
+      const result = await bulkSubmit(selectedIds, currentUser?.email);
+      const failed = result.failed_items?.length || 0;
+      setMessage(`${result.updated_count} submitted. ${failed} failed.`);
       if (questionFilters) setQuestionFilters({ ...questionFilters });
       setFilters({ ...filters });
     } catch (err) {
@@ -431,6 +526,44 @@ export default function Dashboard({ refreshKey }) {
   }
 
   const poolExportFilters = questionFilters || cleanFilters(filters);
+  const selectedQuestions = questions.filter((question) => selectedIds.includes(question.id));
+  const selectedStatus = sameStatus(selectedQuestions);
+
+  function workflowActions() {
+    const role = userRole(currentUser);
+    const canAssign = role === "Super Admin" || role === "Content Manager";
+    const canReview = role === "Super Admin" || role === "Reviewer";
+    const canFinalSubmit = role === "Super Admin" || role === "QA Lead";
+    if (!questionFilters || !selectedIds.length) return null;
+    if (selectedStatus === "Mixed") {
+      return <span className="qm-muted">Select one status at a time</span>;
+    }
+    if (selectedStatus === "Uploaded") {
+      return (
+        <button className="qm-btn ghost" type="button" onClick={() => moveSelected("Draft", "moved to Draft")}>
+          Keep Selected
+        </button>
+      );
+    }
+    if (selectedStatus === "Draft") {
+      return canAssign ? <button className="qm-btn primary" type="button" onClick={bulkAssignSelected}>Assign Selected</button> : null;
+    }
+    if (selectedStatus === "Submitted for Review") {
+      return canAssign ? <button className="qm-btn primary" type="button" onClick={bulkAssignSelected}>Assign Selected</button> : null;
+    }
+    if (selectedStatus === "Under Review") {
+      return canReview ? (
+        <>
+          <button className="qm-btn success" type="button" onClick={bulkApproveSelected}>Approve Selected</button>
+          <button className="qm-btn danger" type="button" onClick={bulkRejectSelected}>Reject Selected</button>
+        </>
+      ) : null;
+    }
+    if (selectedStatus === "Approved") {
+      return canFinalSubmit ? <button className="qm-btn primary" type="button" onClick={bulkSubmitSelected}>Submit Selected</button> : null;
+    }
+    return null;
+  }
 
   return (
     <div className="qm-stack qm-dashboard">
@@ -461,6 +594,18 @@ export default function Dashboard({ refreshKey }) {
           <span>Draft</span>
           <strong>{summary.overall.draft || 0}</strong>
         </div>
+        <div className="qm-status-pill warning">
+          <span>Submitted for Review</span>
+          <strong>{summary.overall.submitted_for_review || 0}</strong>
+        </div>
+        <div className="qm-status-pill info">
+          <span>Assigned</span>
+          <strong>{summary.overall.assigned_for_review || 0}</strong>
+        </div>
+        <div className="qm-status-pill info">
+          <span>Under Review</span>
+          <strong>{summary.overall.under_review || 0}</strong>
+        </div>
         <div className="qm-status-pill info">
           <span>Approved</span>
           <strong>{summary.overall.approved || 0}</strong>
@@ -472,6 +617,14 @@ export default function Dashboard({ refreshKey }) {
         <div className="qm-status-pill danger">
           <span>Rejected</span>
           <strong>{summary.overall.rejected || 0}</strong>
+        </div>
+        <div className="qm-status-pill warning">
+          <span>Sent Back</span>
+          <strong>{summary.overall.sent_back || 0}</strong>
+        </div>
+        <div className="qm-status-pill danger">
+          <span>Duplicate</span>
+          <strong>{summary.overall.duplicate || 0}</strong>
         </div>
       </section>
 
@@ -498,10 +651,7 @@ export default function Dashboard({ refreshKey }) {
           <div className="qm-actions">
             <a className="qm-btn success" href={exportQuestionsExcel(poolExportFilters)}>Export Filtered Excel</a>
             <a className="qm-btn primary" href={exportQuestionsPDF(poolExportFilters)}>Export Filtered PDF</a>
-            <button className="qm-btn ghost" type="button" onClick={() => moveSelected("Draft")}>Keep (→ Draft)</button>
-            <button className="qm-btn success" type="button" onClick={() => moveSelected("Approved")}>Move to Approved</button>
-            <button className="qm-btn danger" type="button" onClick={() => moveSelected("Rejected")}>Move to Rejected</button>
-            <button className="qm-btn primary" type="button" onClick={() => moveSelected("Submitted")}>Submit (Final)</button>
+            {workflowActions()}
           </div>
         </div>
 

@@ -5,13 +5,13 @@ Database helpers used by the question routes.
 """
 
 import json
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from models import Download, Question
+from models import AuditLog, Download, MovementLog, Question, QuestionAssignment, QuestionReview, Role, User
 from schemas import BulkDeleteResponse, BulkStatusResponse, QuestionCreate, QuestionUpdate
 from validators import (
     DELETABLE_STATUSES,
@@ -23,8 +23,128 @@ from validators import (
 )
 
 
-# Statuses tracked in every aggregation bucket.
-BUCKET_STATUSES = ["uploaded", "draft", "submitted", "approved", "rejected"]
+# Statuses tracked in every aggregation bucket. Values are API/database labels;
+# keys are response field names used by the dashboard.
+STATUS_BUCKET_FIELDS = {
+    "Uploaded": "uploaded",
+    "Draft": "draft",
+    "Submitted for Review": "submitted_for_review",
+    "Assigned for Review": "assigned_for_review",
+    "Under Review": "under_review",
+    "Approved": "approved",
+    "Rejected": "rejected",
+    "Sent Back": "sent_back",
+    "Duplicate": "duplicate",
+    "Submitted": "submitted",
+    "Locked": "locked",
+}
+BUCKET_STATUSES = list(STATUS_BUCKET_FIELDS.values())
+
+
+def _actor(reviewed_by: Optional[str] = None, moved_by: Optional[str] = None) -> Optional[str]:
+    return moved_by or reviewed_by
+
+
+def actor_label(user: Optional[User] = None, fallback: Optional[str] = None) -> Optional[str]:
+    if user:
+        return user.email or user.name
+    return fallback
+
+
+def _audit_user_id(user: Optional[User]) -> Optional[int]:
+    return user.id if user else None
+
+
+def log_audit(
+    db: Session,
+    action: str,
+    entity_type: str,
+    entity_id: Optional[int] = None,
+    user: Optional[User] = None,
+    old_value: Optional[Any] = None,
+    new_value: Optional[Any] = None,
+) -> None:
+    db.add(
+        AuditLog(
+            user_id=_audit_user_id(user),
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            old_value=json.dumps(old_value, default=str) if old_value is not None else None,
+            new_value=json.dumps(new_value, default=str) if new_value is not None else None,
+        )
+    )
+
+
+def _log_status_change(
+    db: Session,
+    question: Question,
+    from_status: str,
+    to_status: str,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> None:
+    if from_status == to_status:
+        return
+    db.add(
+        MovementLog(
+            question_id=question.id,
+            from_status=from_status,
+            to_status=to_status,
+            moved_by=moved_by,
+            comment=comment,
+        )
+    )
+
+
+def _ensure_editable(question: Question) -> None:
+    if question.is_locked or question.status in {"Submitted", "Locked"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Submitted/locked questions cannot be edited",
+        )
+
+
+def _ensure_submit_allowed(question: Question) -> None:
+    if question.status != "Approved":
+        raise HTTPException(
+            status_code=400,
+            detail="Only approved questions can be submitted",
+        )
+
+
+def _apply_status_change(
+    db: Session,
+    question: Question,
+    new_status: str,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Question:
+    target = normalize_status(new_status)
+    if target == "Submitted":
+        _ensure_submit_allowed(question)
+
+    from_status = question.status
+    target = validate_status_transition(from_status, target)
+
+    if target != from_status:
+        question.status = target
+        if target in {"Submitted", "Locked"}:
+            question.is_locked = True
+        elif target in {"Draft", "Sent Back", "Submitted for Review", "Assigned for Review", "Under Review", "Approved", "Rejected", "Duplicate"}:
+            question.is_locked = False
+        _log_status_change(
+            db,
+            question,
+            from_status=from_status,
+            to_status=target,
+            moved_by=_actor(reviewed_by, moved_by),
+            comment=comment,
+        )
+    if reviewed_by:
+        question.reviewed_by = reviewed_by
+    return question
 
 
 def _empty_bucket() -> Dict[str, int]:
@@ -34,11 +154,22 @@ def _empty_bucket() -> Dict[str, int]:
     return bucket
 
 
-def create_question(db: Session, payload: QuestionCreate) -> Question:
+def create_question(db: Session, payload: QuestionCreate, user: Optional[User] = None) -> Question:
     data = payload.model_dump()
+    if user and not data.get("created_by"):
+        data["created_by"] = user.email
     validate_question(data)
     question = Question(**data)
     db.add(question)
+    db.flush()
+    log_audit(
+        db,
+        action="question.create",
+        entity_type="question",
+        entity_id=question.id,
+        user=user,
+        new_value={"status": question.status, "created_by": question.created_by},
+    )
     db.commit()
     db.refresh(question)
     return question
@@ -63,6 +194,7 @@ def list_questions(
     status: Optional[str] = None,
     created_by: Optional[str] = None,
     reviewed_by: Optional[str] = None,
+    assigned_to: Optional[str] = None,
     upload_batch_id: Optional[str] = None,
     question_ids: Optional[List[int]] = None,
     skip: int = 0,
@@ -83,6 +215,7 @@ def list_questions(
         status=status,
         created_by=created_by,
         reviewed_by=reviewed_by,
+        assigned_to=assigned_to,
         upload_batch_id=upload_batch_id,
         question_ids=question_ids,
     )
@@ -105,6 +238,7 @@ def apply_question_filters(
     status: Optional[str] = None,
     created_by: Optional[str] = None,
     reviewed_by: Optional[str] = None,
+    assigned_to: Optional[str] = None,
     upload_batch_id: Optional[str] = None,
     question_ids: Optional[List[int]] = None,
 ):
@@ -156,19 +290,24 @@ def apply_question_filters(
         query = query.filter(Question.created_by.ilike(f"%{created_by}%"))
     if reviewed_by:
         query = query.filter(Question.reviewed_by.ilike(f"%{reviewed_by}%"))
+    if assigned_to:
+        query = query.filter(Question.assigned_to.ilike(f"%{assigned_to}%"))
     if upload_batch_id:
         query = query.filter(Question.upload_batch_id == upload_batch_id)
 
     return query
 
 
-def update_question(db: Session, question_id: int, payload: QuestionUpdate) -> Optional[Question]:
+def update_question(db: Session, question_id: int, payload: QuestionUpdate, user: Optional[User] = None) -> Optional[Question]:
     question = get_question(db, question_id)
     if not question:
         return None
 
     incoming = payload.model_dump(exclude_unset=True)
+    if incoming:
+        _ensure_editable(question)
 
+    from_status = question.status
     if "status" in incoming and incoming["status"] != question.status:
         incoming["status"] = validate_status_transition(question.status, incoming["status"])
 
@@ -183,12 +322,32 @@ def update_question(db: Session, question_id: int, payload: QuestionUpdate) -> O
         question.correct_answer = merged.get("correct_answer")
         question.correct_answers = merged.get("correct_answers")
 
+    if "status" in incoming and incoming["status"] != from_status:
+        _log_status_change(
+            db,
+            question,
+            from_status=from_status,
+            to_status=incoming["status"],
+            moved_by=question.reviewed_by,
+            comment="Status changed during question update",
+        )
+    if incoming:
+        log_audit(
+            db,
+            action="question.update",
+            entity_type="question",
+            entity_id=question.id,
+            user=user,
+            old_value={"status": from_status},
+            new_value=incoming,
+        )
+
     db.commit()
     db.refresh(question)
     return question
 
 
-def delete_question(db: Session, question_id: int) -> bool:
+def delete_question(db: Session, question_id: int, user: Optional[User] = None) -> bool:
     """Hard-delete. Approved and Submitted rows are protected and raise 400."""
     question = get_question(db, question_id)
     if not question:
@@ -201,7 +360,16 @@ def delete_question(db: Session, question_id: int) -> bool:
                 f"Only {sorted(DELETABLE_STATUSES)} questions may be deleted."
             ),
         )
+    old_value = {"status": question.status, "question_text": question.question_text}
     db.delete(question)
+    log_audit(
+        db,
+        action="question.delete",
+        entity_type="question",
+        entity_id=question_id,
+        user=user,
+        old_value=old_value,
+    )
     db.commit()
     return True
 
@@ -253,15 +421,21 @@ def change_status(
     question_id: int,
     new_status: str,
     reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
 ) -> Optional[Question]:
     question = get_question(db, question_id)
     if not question:
         return None
 
-    target = validate_status_transition(question.status, new_status)
-    question.status = target
-    if reviewed_by:
-        question.reviewed_by = reviewed_by
+    _apply_status_change(
+        db,
+        question,
+        new_status,
+        reviewed_by=reviewed_by,
+        moved_by=moved_by,
+        comment=comment,
+    )
 
     db.commit()
     db.refresh(question)
@@ -273,6 +447,8 @@ def bulk_change_status(
     question_ids: List[int],
     new_status: str,
     reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
 ) -> BulkStatusResponse:
     target = normalize_status(new_status)
     questions = db.query(Question).filter(Question.id.in_(question_ids)).all()
@@ -288,14 +464,18 @@ def bulk_change_status(
             continue
 
         try:
-            validate_status_transition(question.status, target)
+            _apply_status_change(
+                db,
+                question,
+                target,
+                reviewed_by=reviewed_by,
+                moved_by=moved_by,
+                comment=comment,
+            )
         except HTTPException as exc:
             failed_items.append({"question_id": question_id, "reason": str(exc.detail)})
             continue
 
-        question.status = target
-        if reviewed_by:
-            question.reviewed_by = reviewed_by
         updated_count += 1
 
     if updated_count:
@@ -305,13 +485,445 @@ def bulk_change_status(
         requested_count=len(question_ids),
         updated_count=updated_count,
         failed_items=failed_items,
+        invalid_question_ids=[item["question_id"] for item in failed_items],
+    )
+
+
+def _require_comment(comment: Optional[str], action: str) -> None:
+    if not comment or not comment.strip():
+        raise HTTPException(status_code=400, detail=f"{action} requires a comment")
+
+
+def _require_assigned_reviewer(question: Question, user: Optional[User]) -> None:
+    if not user:
+        return
+    role = user.role.name if user.role else ""
+    if role == "Super Admin":
+        return
+    if role == "Reviewer" and question.assigned_to != user.email:
+        raise HTTPException(status_code=403, detail="Reviewer can only act on assigned questions")
+
+
+def _mark_assignment_status(db: Session, question_id: int, status: str) -> None:
+    assignments = (
+        db.query(QuestionAssignment)
+        .filter(QuestionAssignment.question_id == question_id, QuestionAssignment.status == "Active")
+        .all()
+    )
+    for assignment in assignments:
+        assignment.status = status
+
+
+def submit_for_review(
+    db: Session,
+    question_id: int,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    _ensure_editable(question)
+    if question.status not in {"Draft", "Sent Back"}:
+        raise HTTPException(status_code=400, detail="Only Draft or Sent Back questions can be submitted for review")
+    actor = actor_label(user, moved_by)
+    from_status = question.status
+    _apply_status_change(db, question, "Submitted for Review", moved_by=actor, comment=comment)
+    question.assigned_to = None
+    log_audit(
+        db,
+        action="workflow.submit_for_review",
+        entity_type="question",
+        entity_id=question.id,
+        user=user,
+        old_value={"status": from_status},
+        new_value={"status": question.status},
+    )
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def assign_reviewer(
+    db: Session,
+    question_id: int,
+    assigned_to: str,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    _ensure_editable(question)
+    if question.status not in {"Draft", "Submitted for Review", "Assigned for Review", "Sent Back"}:
+        raise HTTPException(status_code=400, detail="Only Draft, Submitted for Review, Sent Back, or already assigned questions can be assigned")
+    reviewer = db.query(User).filter(User.email == assigned_to).first()
+    if not reviewer or not reviewer.is_active or not reviewer.role or reviewer.role.name != "Reviewer":
+        raise HTTPException(status_code=400, detail="assigned_to must be an active Reviewer email")
+    actor = actor_label(user, moved_by)
+    from_status = question.status
+    question.assigned_to = assigned_to
+    _mark_assignment_status(db, question.id, "Reassigned")
+    db.add(
+        QuestionAssignment(
+            question_id=question.id,
+            assigned_by=actor or "system",
+            assigned_to=assigned_to,
+            status="Active",
+        )
+    )
+    _apply_status_change(db, question, "Assigned for Review", moved_by=actor, comment=comment or f"Assigned to {assigned_to}")
+    log_audit(
+        db,
+        action="workflow.assign_reviewer",
+        entity_type="question",
+        entity_id=question.id,
+        user=user,
+        old_value={"status": from_status, "assigned_to": None},
+        new_value={"status": question.status, "assigned_to": assigned_to},
+    )
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def start_review(
+    db: Session,
+    question_id: int,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    _ensure_editable(question)
+    if question.status != "Assigned for Review":
+        raise HTTPException(status_code=400, detail="Only assigned questions can move under review")
+    _require_assigned_reviewer(question, user)
+    actor = actor_label(user, moved_by)
+    _apply_status_change(db, question, "Under Review", reviewed_by=actor, moved_by=actor, comment=comment or "Review started")
+    log_audit(db, "workflow.start_review", "question", question.id, user, {"status": "Assigned for Review"}, {"status": "Under Review"})
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def review_question(
+    db: Session,
+    question_id: int,
+    action: str,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    normalized_action = normalize_status(action)
+    if normalized_action not in {"Approved", "Rejected", "Sent Back", "Duplicate"}:
+        raise HTTPException(status_code=400, detail="Review action must be Approved, Rejected, Sent Back, or Duplicate")
+    if normalized_action in {"Rejected", "Sent Back"}:
+        _require_comment(comment, normalized_action)
+
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    _ensure_editable(question)
+    if question.status not in {"Under Review", "Assigned for Review"}:
+        raise HTTPException(status_code=400, detail="Only assigned or under-review questions can be reviewed")
+    _require_assigned_reviewer(question, user)
+
+    actor = actor_label(user, moved_by)
+    old_status = question.status
+    _apply_status_change(db, question, normalized_action, reviewed_by=actor, moved_by=actor, comment=comment)
+    question.reviewed_by = actor
+    if normalized_action in {"Approved", "Rejected", "Sent Back", "Duplicate"}:
+        _mark_assignment_status(db, question.id, "Completed")
+        question.assigned_to = question.created_by if normalized_action == "Sent Back" else None
+    db.add(
+        QuestionReview(
+            question_id=question.id,
+            reviewer_id=actor or "system",
+            action=normalized_action,
+            comment=comment,
+        )
+    )
+    log_audit(
+        db,
+        action=f"workflow.review.{normalized_action.lower().replace(' ', '_')}",
+        entity_type="question",
+        entity_id=question.id,
+        user=user,
+        old_value={"status": old_status},
+        new_value={"status": question.status, "comment": comment},
+    )
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def approve_question(
+    db: Session,
+    question_id: int,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> Optional[Question]:
+    return review_question(db, question_id, "Approved", user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+
+
+def reject_question(
+    db: Session,
+    question_id: int,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> Optional[Question]:
+    return review_question(db, question_id, "Rejected", user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+
+
+def final_submit_question(
+    db: Session,
+    question_id: int,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    if question.status != "Approved":
+        raise HTTPException(status_code=400, detail="Only approved questions can be submitted")
+    actor = actor_label(user, moved_by)
+    _apply_status_change(db, question, "Submitted", reviewed_by=actor, moved_by=actor, comment=comment or "Final submitted")
+    question.final_approved_by = actor
+    question.assigned_to = None
+    question.is_locked = True
+    log_audit(db, "workflow.final_submit", "question", question.id, user, {"status": "Approved"}, {"status": "Submitted", "is_locked": True})
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def submit_question(
+    db: Session,
+    question_id: int,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> Optional[Question]:
+    return final_submit_question(db, question_id, user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+
+
+def send_back_question(
+    db: Session,
+    question_id: int,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> Optional[Question]:
+    _require_comment(comment, "Send Back")
+    question = get_question(db, question_id)
+    if not question:
+        return None
+    _ensure_editable(question)
+    actor = actor_label(user, _actor(reviewed_by, moved_by))
+    old_status = question.status
+    if question.status in {"Under Review", "Assigned for Review"}:
+        _require_assigned_reviewer(question, user)
+        target = "Sent Back"
+    elif question.status == "Approved":
+        target = "Sent Back"
+    else:
+        raise HTTPException(status_code=400, detail="Only approved or under-review questions can be sent back")
+    _apply_status_change(db, question, target, reviewed_by=actor, moved_by=actor, comment=comment)
+    question.assigned_to = question.created_by
+    _mark_assignment_status(db, question.id, "Completed")
+    log_audit(db, "workflow.send_back", "question", question.id, user, {"status": old_status}, {"status": target, "comment": comment})
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+def mark_duplicate_question(
+    db: Session,
+    question_id: int,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Optional[Question]:
+    return review_question(db, question_id, "Duplicate", user=user, moved_by=moved_by, comment=comment)
+
+
+def _bulk_transition_from(
+    db: Session,
+    question_ids: List[int],
+    required_status: str,
+    target_status: str,
+    invalid_reason: str,
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> BulkStatusResponse:
+    questions = db.query(Question).filter(Question.id.in_(question_ids)).all()
+    found_by_id = {question.id: question for question in questions}
+
+    failed_items = []
+    updated_count = 0
+
+    for question_id in question_ids:
+        question = found_by_id.get(question_id)
+        if not question:
+            failed_items.append({"question_id": question_id, "reason": "Question not found"})
+            continue
+        if question.status != required_status:
+            failed_items.append({"question_id": question_id, "reason": invalid_reason})
+            continue
+
+        try:
+            _apply_status_change(
+                db,
+                question,
+                target_status,
+                reviewed_by=reviewed_by,
+                moved_by=moved_by,
+                comment=comment,
+            )
+        except HTTPException as exc:
+            failed_items.append({"question_id": question_id, "reason": str(exc.detail)})
+            continue
+
+        updated_count += 1
+
+    if updated_count:
+        db.commit()
+
+    return BulkStatusResponse(
+        requested_count=len(question_ids),
+        updated_count=updated_count,
+        failed_items=failed_items,
+        invalid_question_ids=[item["question_id"] for item in failed_items],
+    )
+
+
+def bulk_approve_questions(
+    db: Session,
+    question_ids: List[int],
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> BulkStatusResponse:
+    return _bulk_review_action(db, question_ids, "Approved", user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+
+
+def bulk_reject_questions(
+    db: Session,
+    question_ids: List[int],
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> BulkStatusResponse:
+    _require_comment(comment, "Bulk reject")
+    return _bulk_review_action(db, question_ids, "Rejected", user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+
+
+def bulk_submit_questions(
+    db: Session,
+    question_ids: List[int],
+    reviewed_by: Optional[str] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+    user: Optional[User] = None,
+) -> BulkStatusResponse:
+    failed_items = []
+    updated_count = 0
+    for question_id in question_ids:
+        try:
+            question = get_question(db, question_id)
+            if not question:
+                failed_items.append({"question_id": question_id, "reason": "Question not found"})
+                continue
+            if question.status != "Approved":
+                failed_items.append({"question_id": question_id, "reason": "Only approved questions can be submitted"})
+                continue
+            final_submit_question(db, question_id, user=user, moved_by=_actor(reviewed_by, moved_by), comment=comment)
+            updated_count += 1
+        except HTTPException as exc:
+            db.rollback()
+            failed_items.append({"question_id": question_id, "reason": str(exc.detail)})
+
+    return BulkStatusResponse(
+        requested_count=len(question_ids),
+        updated_count=updated_count,
+        failed_items=failed_items,
+        invalid_question_ids=[item["question_id"] for item in failed_items],
+    )
+
+
+def bulk_assign_questions(
+    db: Session,
+    question_ids: List[int],
+    assigned_to: str,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> BulkStatusResponse:
+    failed_items = []
+    updated_count = 0
+    for question_id in question_ids:
+        try:
+            if not assign_reviewer(db, question_id, assigned_to, user=user, moved_by=moved_by, comment=comment):
+                failed_items.append({"question_id": question_id, "reason": "Question not found"})
+                continue
+            updated_count += 1
+        except HTTPException as exc:
+            db.rollback()
+            failed_items.append({"question_id": question_id, "reason": str(exc.detail)})
+    return BulkStatusResponse(
+        requested_count=len(question_ids),
+        updated_count=updated_count,
+        failed_items=failed_items,
+        invalid_question_ids=[item["question_id"] for item in failed_items],
+    )
+
+
+def _bulk_review_action(
+    db: Session,
+    question_ids: List[int],
+    action: str,
+    user: Optional[User] = None,
+    moved_by: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> BulkStatusResponse:
+    failed_items = []
+    updated_count = 0
+    for question_id in question_ids:
+        try:
+            if not review_question(db, question_id, action, user=user, moved_by=moved_by, comment=comment):
+                failed_items.append({"question_id": question_id, "reason": "Question not found"})
+                continue
+            updated_count += 1
+        except HTTPException as exc:
+            db.rollback()
+            failed_items.append({"question_id": question_id, "reason": str(exc.detail)})
+    return BulkStatusResponse(
+        requested_count=len(question_ids),
+        updated_count=updated_count,
+        failed_items=failed_items,
+        invalid_question_ids=[item["question_id"] for item in failed_items],
     )
 
 
 def _status_counts(rows) -> Dict[str, int]:
     result = _empty_bucket()
     for status, count in rows:
-        key = (status or "").lower()
+        key = STATUS_BUCKET_FIELDS.get(status or "")
         result["total"] += count
         if key in result:
             result[key] += count
@@ -327,7 +939,7 @@ def _grouped_summary(db: Session, scope, column_name: str, output_name: str) -> 
         if label not in grouped:
             grouped[label] = {output_name: label, **_empty_bucket()}
         grouped[label]["total"] += count
-        key = (status or "").lower()
+        key = STATUS_BUCKET_FIELDS.get(status or "")
         if key in grouped[label]:
             grouped[label][key] += count
     return list(grouped.values())
@@ -349,7 +961,7 @@ def _domain_wise_summary(db: Session, scope) -> List[dict]:
         if label not in grouped:
             grouped[label] = {"domain": label, **_empty_bucket()}
         grouped[label]["total"] += count
-        key = (status or "").lower()
+        key = STATUS_BUCKET_FIELDS.get(status or "")
         if key in grouped[label]:
             grouped[label][key] += count
     return sorted(grouped.values(), key=lambda item: item["total"], reverse=True)
@@ -404,7 +1016,7 @@ def _domain_breakdown_summary(db: Session, scope) -> List[dict]:
                 **_empty_bucket(),
             }
         grouped[key_tuple]["total"] += count
-        status_key = (status or "").lower()
+        status_key = STATUS_BUCKET_FIELDS.get(status or "")
         if status_key in grouped[key_tuple]:
             grouped[key_tuple][status_key] += count
     return sorted(grouped.values(), key=lambda item: (-item["total"], item["class_level"], item["subject"]))
@@ -504,7 +1116,7 @@ def _class_level_summary(db: Session, scope) -> List[dict]:
             }
 
         grouped[label]["total"] += count
-        key = (status or "").lower()
+        key = STATUS_BUCKET_FIELDS.get(status or "")
         if key in grouped[label]:
             grouped[label][key] += count
 
@@ -571,7 +1183,7 @@ def powerbi_analytics(db: Session) -> dict:
                 **{key: 0 for key in BUCKET_STATUSES},
             }
         reviewer_map[name]["total_reviewed"] += count
-        key = (status or "").lower()
+        key = STATUS_BUCKET_FIELDS.get(status or "")
         if key in reviewer_map[name]:
             reviewer_map[name][key] += count
 
@@ -682,3 +1294,45 @@ def list_downloads(db: Session, limit: int = 200) -> List[Download]:
         .limit(limit)
         .all()
     )
+
+
+def list_movement_logs(db: Session, limit: int = 500) -> List[MovementLog]:
+    return (
+        db.query(MovementLog)
+        .order_by(MovementLog.moved_at.desc(), MovementLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def list_audit_logs(db: Session, limit: int = 500) -> List[AuditLog]:
+    return (
+        db.query(AuditLog)
+        .order_by(AuditLog.timestamp.desc(), AuditLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def reviewer_workload(db: Session) -> List[dict]:
+    rows = (
+        db.query(Question.assigned_to, Question.status, func.count(Question.id))
+        .filter(Question.assigned_to.isnot(None))
+        .group_by(Question.assigned_to, Question.status)
+        .order_by(Question.assigned_to)
+        .all()
+    )
+    grouped: Dict[str, dict] = {}
+    for assigned_to, status, count in rows:
+        reviewer = assigned_to or "Unassigned"
+        if reviewer not in grouped:
+            grouped[reviewer] = {"reviewer": reviewer, **_empty_bucket()}
+        grouped[reviewer]["total"] += count
+        key = STATUS_BUCKET_FIELDS.get(status or "")
+        if key in grouped[reviewer]:
+            grouped[reviewer][key] += count
+    return sorted(grouped.values(), key=lambda item: item["total"], reverse=True)
+
+
+def list_roles(db: Session) -> List[Role]:
+    return db.query(Role).order_by(Role.name).all()

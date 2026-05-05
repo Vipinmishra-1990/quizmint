@@ -17,7 +17,7 @@ function formatFilters(json) {
     const parsed = typeof json === "string" ? JSON.parse(json) : json;
     const entries = Object.entries(parsed);
     if (!entries.length) return "All questions";
-    return entries.map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(",") : value}`).join(" · ");
+    return entries.map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(",") : value}`).join(" - ");
   } catch {
     return String(json);
   }

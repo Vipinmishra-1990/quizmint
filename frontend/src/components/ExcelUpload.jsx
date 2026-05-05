@@ -11,7 +11,7 @@ const TEMPLATE_TYPES = [
   { value: "CASE_STUDY", label: "Case study" },
 ];
 
-export default function ExcelUpload({ onUploaded, onSwitchTab }) {
+export default function ExcelUpload({ onUploaded, onSwitchTab, currentUser }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [selectedTypes, setSelectedTypes] = useState(TEMPLATE_TYPES.map((type) => type.value));
   const [busy, setBusy] = useState(false);
@@ -169,7 +169,10 @@ export default function ExcelUpload({ onUploaded, onSwitchTab }) {
           )}
           <div className="qm-result-grid">
             <div><strong>{result.total_rows}</strong><span>Total rows</span></div>
-            <div><strong>{result.successfully_inserted_rows}</strong><span>Sent to Upload Review</span></div>
+            <div>
+              <strong>{result.successfully_inserted_rows}</strong>
+              <span>{currentUser?.role_name === "Author" ? "Saved as Draft" : "Sent to Upload Review"}</span>
+            </div>
             <div><strong>{result.failed_rows}</strong><span>Failed</span></div>
           </div>
           {!result.validation_failed && result.successfully_inserted_rows > 0 && onSwitchTab && (
@@ -177,9 +180,9 @@ export default function ExcelUpload({ onUploaded, onSwitchTab }) {
               <button
                 type="button"
                 className="qm-btn primary"
-                onClick={() => onSwitchTab("Upload Review")}
+                onClick={() => onSwitchTab(currentUser?.role_name === "Author" ? "My Drafts" : "Upload Review")}
               >
-                Go to Upload Review →
+                {currentUser?.role_name === "Author" ? "Go to My Drafts" : "Go to Upload Review"}
               </button>
             </div>
           )}

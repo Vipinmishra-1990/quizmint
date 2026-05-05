@@ -21,17 +21,34 @@ const EMPTY_FILTERS = {
   status: "",
   created_by: "",
   reviewed_by: "",
+  assigned_to: "",
 };
 
 const STATUS_PILL = {
   Uploaded: "warning",
   Draft: "neutral",
+  "Submitted for Review": "warning",
+  "Assigned for Review": "info",
+  "Under Review": "info",
   Submitted: "success",
-  Approved: "info",
+  Approved: "success",
   Rejected: "danger",
+  "Sent Back": "warning",
+  Duplicate: "danger",
+  Locked: "success",
 };
 
-export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }) {
+function canEditQuestion(question, currentUser) {
+  if (question.is_locked || ["Submitted", "Locked"].includes(question.status)) return false;
+  if (currentUser?.role_name === "Super Admin") return true;
+  return (
+    currentUser?.role_name === "Author" &&
+    question.created_by === currentUser.email &&
+    ["Draft", "Sent Back"].includes(question.status)
+  );
+}
+
+export default function QuestionBank({ refreshKey, onEdit, initialFilters = {}, currentUser }) {
   const [draftFilters, setDraftFilters] = useState(EMPTY_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState(EMPTY_FILTERS);
   const [questions, setQuestions] = useState([]);
@@ -187,9 +204,15 @@ export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }
               <option value="">Any</option>
               <option>Uploaded</option>
               <option>Draft</option>
+              <option>Submitted for Review</option>
+              <option>Assigned for Review</option>
+              <option>Under Review</option>
               <option>Approved</option>
               <option>Submitted</option>
               <option>Rejected</option>
+              <option>Sent Back</option>
+              <option>Duplicate</option>
+              <option>Locked</option>
             </select>
           </label>
           <label>
@@ -199,6 +222,10 @@ export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }
           <label>
             Reviewed By
             <input name="reviewed_by" value={draftFilters.reviewed_by} onChange={change} placeholder="Reviewer name" />
+          </label>
+          <label>
+            Assigned To
+            <input name="assigned_to" value={draftFilters.assigned_to} onChange={change} placeholder="reviewer@quizmint.local" />
           </label>
         </div>
 
@@ -219,7 +246,7 @@ export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }
             <span>
               {loading
                 ? "Fetching questions..."
-                : `${questions.length} matching question${questions.length === 1 ? "" : "s"} · ${selectedIds.length} selected`}
+                : `${questions.length} matching question${questions.length === 1 ? "" : "s"} - ${selectedIds.length} selected`}
             </span>
           </div>
           <div className="qm-actions">
@@ -259,7 +286,7 @@ export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }
                   <th>Difficulty</th>
                   <th>Status</th>
                   <th>Created By</th>
-                  <th>Reviewed By</th>
+                  <th>Assigned / Reviewed</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -296,15 +323,17 @@ export default function QuestionBank({ refreshKey, onEdit, initialFilters = {} }
                       </span>
                     </td>
                     <td>{question.created_by || "-"}</td>
-                    <td>{question.reviewed_by || "-"}</td>
+                    <td>{question.assigned_to || question.reviewed_by || "-"}</td>
                     <td>
                       <div className="qm-actions">
                         <button className="qm-btn small" type="button" onClick={() => setViewing(question)}>
                           View
                         </button>
-                        <button className="qm-btn small" type="button" onClick={() => onEdit?.(question)}>
-                          Edit
-                        </button>
+                        {canEditQuestion(question, currentUser) && (
+                          <button className="qm-btn small" type="button" onClick={() => onEdit?.(question)}>
+                            Edit
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

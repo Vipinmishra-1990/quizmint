@@ -14,7 +14,7 @@ import ViewQuestionModal from "./ViewQuestionModal";
  * Admin chooses Keep (-> Draft) or Delete (permanent remove) per row, or in bulk.
  * Once a row leaves the Uploaded status it disappears from this view.
  */
-export default function UploadReview({ refreshKey, onChanged }) {
+export default function UploadReview({ refreshKey, onChanged, currentUser }) {
   const [questions, setQuestions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState([]);
@@ -79,7 +79,7 @@ export default function UploadReview({ refreshKey, onChanged }) {
       return;
     }
     try {
-      const result = await keepUploaded(selectedIds, "Vipin");
+      const result = await keepUploaded(selectedIds, currentUser?.email);
       const failed = result.failed_items?.length || 0;
       setActionMessage(`${result.updated_count} moved to Draft. ${failed} failed.`);
       load();
@@ -114,7 +114,7 @@ export default function UploadReview({ refreshKey, onChanged }) {
           <span>
             {loading
               ? "Loading uploaded rows..."
-              : `${questions.length} pending review · ${selectedIds.length} selected`}
+              : `${questions.length} pending review - ${selectedIds.length} selected`}
           </span>
         </div>
         <div className="qm-actions">
